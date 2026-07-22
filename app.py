@@ -16,7 +16,8 @@ def load_all_models():
     dir_sekarang = os.path.dirname(os.path.abspath(__file__))
     
     path_rf = os.path.join(dir_sekarang, 'rf_model.pkl')
-    path_scaler_rf = os.path.join(dir_sekarang, 'scaler_rf.pkl')
+    path_scaler_rf = os.path.join(dir_sekarang, 'scaler_unified.pkl')
+    #scaler_rf = joblib.load('scaler_unified.pkl')
     path_ols = os.path.join(dir_sekarang, 'ols_model.pkl')
     path_scaler_ols = os.path.join(dir_sekarang, 'scaler_ols.pkl')
     path_gwr = os.path.join(dir_sekarang, 'gwr_stats.pkl')

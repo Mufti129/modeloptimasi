@@ -1,10 +1,10 @@
-import streamlit as st
+import os
+import joblib
 import pandas as pd
 import numpy as np
-import joblib
+import streamlit as st
 from scipy.spatial.distance import cdist
 from pyproj import Transformer
-import os
 
 st.set_page_config(page_title="PGI 3-Model Analytics & Forecasting", layout="wide")
 
@@ -13,11 +13,10 @@ st.set_page_config(page_title="PGI 3-Model Analytics & Forecasting", layout="wid
 # ========================================================
 @st.cache_resource
 def load_all_models():
-    dir_sekarang = os.path.dirname(os.path.abspath(__file__))
+    dir_sekarang = os.path.dirname(os.path.abspath(__file__)) if '__file__' in locals() else '.'
     
     path_rf = os.path.join(dir_sekarang, 'rf_model.pkl')
     path_scaler_rf = os.path.join(dir_sekarang, 'scaler_unified.pkl')
-    #scaler_rf = joblib.load('scaler_unified.pkl')
     path_ols = os.path.join(dir_sekarang, 'ols_model.pkl')
     path_scaler_ols = os.path.join(dir_sekarang, 'scaler_ols.pkl')
     path_gwr = os.path.join(dir_sekarang, 'gwr_stats.pkl')
@@ -34,7 +33,7 @@ try:
     rf_model, scaler_rf, ols_model, scaler_ols, gwr_meta = load_all_models()
     df_ref = gwr_meta['df_spatial_reference']
 except Exception as e:
-    st.error(f"Gagal memuat komponen model (.pkl). Pastikan semua file pkl ada di root folder repository Anda. Detail Error: {e}")
+    st.error(f"Gagal memuat komponen model (.pkl). Pastikan semua file pkl ada di direktori yang sama. Detail Error: {e}")
     st.stop()
 
 
@@ -44,7 +43,7 @@ except Exception as e:
 def hitung_prediksi_batch(df_input, ols_model, scaler_ols, rf_model, scaler_rf, gwr_meta, df_ref):
     df_res = df_input.copy()
     
-    # Penyelarasan nama kolom jika pengguna menggunakan singkatan (lat/lon) dari file data mining
+    # Penyelarasan nama kolom
     if 'lat' in df_res.columns and 'latitude' not in df_res.columns:
         df_res['latitude'] = df_res['lat']
     if 'lon' in df_res.columns and 'longitude' not in df_res.columns:
@@ -61,28 +60,52 @@ def hitung_prediksi_batch(df_input, ols_model, scaler_ols, rf_model, scaler_rf, 
     if 'tipe_jalan' in df_res.columns:
         df_res['jalan_mapped'] = df_res['tipe_jalan'].map(jalan_map).fillna(1).astype(int)
 
+    # Imputasi default jika fitur turunan belum ada
+    for col in ['jumlah_restoran', 'jumlah_fasilitas_belanja', 'jumlah_toko_ponsel', 'lebar_ruko', 'umk', 'jumlah_kompetitor', 'penduduk']:
+        if col not in df_res.columns:
+            df_res[col] = 0
+
     # --- Feature Engineering ---
     df_res['commercial_hub_index'] = df_res['jumlah_restoran'] + df_res['jumlah_fasilitas_belanja'] + df_res['jumlah_toko_ponsel']
     df_res['premium_spot_score'] = df_res['lebar_ruko'] * df_res['umk']
     df_res['comp_per_pop'] = df_res['jumlah_kompetitor'] / (df_res['penduduk'] + 1)
     
+    # ----------------------------------------------------
     # 1. PREDIKSI MODEL OLS
-    X_ols_raw = df_res[gwr_meta['features_final']].copy()
+    # ----------------------------------------------------
+    # Fitur OLS yang digunakan saat pelatihan
+    features_en_ols = [
+        'umk', 'penduduk', 'kemiskinan',
+        'jumlah_fasilitas_belanja', 'jumlah_toko_ponsel',
+        'jumlah_kompetitor', 'jumlah_pasar_tradisional',
+        'jarak_pasar', 'jumlah_restoran', 'lebar_ruko', 'jalan_mapped', 'jumlah_bangunan',
+        'commercial_hub_index', 'premium_spot_score', 'comp_per_pop'
+    ]
+    X_ols_raw = df_res[features_en_ols].copy()
     X_ols_scaled = scaler_ols.transform(X_ols_raw)
-    X_ols_df = pd.DataFrame(X_ols_scaled, columns=gwr_meta['features_final'])
-    X_ols_const = np.hstack([np.ones((len(X_ols_df), 1)), X_ols_df.values])
+    X_ols_df = pd.DataFrame(X_ols_scaled, columns=features_en_ols)
+    X_ols_df.insert(0, 'const', 1.0)
     
-    preds_ols = ols_model.predict(X_ols_const)
+    # Ambil fitur terpilih oleh OLS
+    fitur_ols_model = list(ols_model.params.index)
+    preds_ols = ols_model.predict(X_ols_df[fitur_ols_model])
     df_res['Prediksi_Omzet_OLS'] = np.clip(preds_ols, 0, None)
 
-    # 2. PREDIKSI MODEL RANDOM FOREST
-    df_sim_rf = df_res.copy()
-    df_sim_rf[gwr_meta['features_final']] = scaler_rf.transform(df_sim_rf[gwr_meta['features_final']])
-    X_rf_final = df_sim_rf[gwr_meta['features_eng']]
-    pred_log_rf = rf_model.predict(X_rf_final)
+    # ----------------------------------------------------
+    # 2. PREDIKSI MODEL RANDOM FOREST (RFE)
+    # ----------------------------------------------------
+    features_eng = gwr_meta['features_eng']
+    X_rf_scaled = scaler_rf.transform(df_res[features_eng])
+    X_rf_scaled_df = pd.DataFrame(X_rf_scaled, columns=features_eng)
+    
+    # Mengambil fitur hasil RFE yang disimpan di gwr_meta
+    rf_selected_cols = gwr_meta.get('features_rf_selected', features_eng)
+    pred_log_rf = rf_model.predict(X_rf_scaled_df[rf_selected_cols])
     df_res['Prediksi_Omzet_RF'] = np.expm1(pred_log_rf)
 
+    # ----------------------------------------------------
     # 3. PREDIKSI MODEL SPASIAL GWR
+    # ----------------------------------------------------
     transformer = Transformer.from_crs("EPSG:4326", "EPSG:32748", always_xy=True)
     preds_gwr = []
     nama_cabang_dekat = []
@@ -131,13 +154,12 @@ st.sidebar.caption("Data Analytics © 2026")
 
 
 # ========================================================
-# HALAMAN 1: SIMULASI CABANG BARU (BISA BATCH ATAU MANUAL)
+# HALAMAN 1: SIMULASI CABANG BARU (BATCH / MANUAL)
 # ========================================================
 if menu_terpilih == "Simulasi Cabang Baru":
     st.title("Simulasi Perbandingan 3 Model Forecasting Omzet PGI")
-    st.write("Sistem ini membandingkan hasil model OLS, Random Forest, dan Koreksi Spasial GWR untuk analisis ekspansi cabang.")
+    st.write("Sistem ini membandingkan hasil model OLS, Random Forest (RFE), dan Koreksi Spasial GWR untuk analisis ekspansi cabang.")
 
-    # Tombol pilihan metode input agar pengguna bisa memilih fleksibel
     metode_input = st.radio(
         "Pilih Metode Input Parameter Data:", 
         ["Upload File Batch (Banyak Data)", "Input Manual"], 
@@ -147,8 +169,6 @@ if menu_terpilih == "Simulasi Cabang Baru":
     # --- OPSI 1: UPLOAD BATCH ---
     if metode_input == "Upload File Batch (Banyak Data)":
         st.markdown("### Prediksi Batch Massal via File CSV / Excel")
-        st.write("Unggah file data mining")
-        
         file_diunggah = st.file_uploader("Pilih file CSV atau Excel:", type=['csv', 'xlsx'])
         
         if file_diunggah is not None:
@@ -169,7 +189,6 @@ if menu_terpilih == "Simulasi Cabang Baru":
                     st.markdown("---")
                     st.subheader("Hasil Komparasi Evaluasi Omzet")
                     
-                    # Menyusun struktur kolom output tampilan
                     kolom_output = []
                     if 'nama_cabang' in df_hasil.columns:
                         kolom_output.append('nama_cabang')
@@ -178,7 +197,6 @@ if menu_terpilih == "Simulasi Cabang Baru":
                     
                     kolom_output.extend(['Prediksi_Omzet_OLS', 'Prediksi_Omzet_RF', 'Prediksi_Omzet_GWR'])
                     
-                    # Cek keberadaan nilai aktual
                     if 'avg_omzet' in df_hasil.columns:
                         df_hasil = df_hasil.rename(columns={'avg_omzet': 'Omzet_Actual'})
                         kolom_output.append('Omzet_Actual')
@@ -186,7 +204,6 @@ if menu_terpilih == "Simulasi Cabang Baru":
                     else:
                         has_actual = False
                     
-                    # Format Rupiah
                     format_dict = {
                         'Prediksi_Omzet_OLS': 'Rp {:,.2f}',
                         'Prediksi_Omzet_RF': 'Rp {:,.2f}',
@@ -206,7 +223,7 @@ if menu_terpilih == "Simulasi Cabang Baru":
             except Exception as err:
                 st.error(f"Gagal memproses file batch. Periksa nama kolom data Anda. Detail Error: {err}")
 
-    # --- OPSI 2: INPUT MANUAL (TIDAK DIHILANGKAN, PERSIS SEPERTI VERSI AWAL) ---
+    # --- OPSI 2: INPUT MANUAL ---
     else:
         st.markdown("### Masukkan Parameter Karakteristik Cabang Secara Manual")
         with st.form("simulation_form"):
@@ -234,7 +251,6 @@ if menu_terpilih == "Simulasi Cabang Baru":
             submitted = st.form_submit_button("Jalankan Kalkulasi Prediksi", type="primary")
 
         if submitted:
-            # Mengubah input manual ke struktur DataFrame tunggal agar diproses via helper yang sama
             df_manual_input = pd.DataFrame([{
                 'latitude': new_lat, 'longitude': new_lon, 'umk': new_umk, 'penduduk': new_penduduk,
                 'kemiskinan': new_kemiskinan, 'lebar_ruko': new_lebar_ruko, 'jumlah_bangunan': new_jumlah_bangunan,
@@ -255,8 +271,8 @@ if menu_terpilih == "Simulasi Cabang Baru":
                 st.metric(label="1. OLS Baseline Model", value=f"Rp {row_hasil['Prediksi_Omzet_OLS']:,.2f}".replace(",", "."))
                 st.caption("Prediksi tren linear global tanpa pembobotan lokal geografis.")
             with m_col2:
-                st.metric(label="2. Random Forest (Optimasi)", value=f"Rp {row_hasil['Prediksi_Omzet_RF']:,.2f}".replace(",", "."))
-                st.caption("Akurat dalam mengenali pola interaksi non-linear parameter bisnis.")
+                st.metric(label="2. Random Forest (RFE Teroptimasi)", value=f"Rp {row_hasil['Prediksi_Omzet_RF']:,.2f}".replace(",", "."))
+                st.caption("Akurat dalam mengenali pola non-linear dengan fitur terpenting.")
             with m_col3:
                 st.metric(label="3. Spasial GWR Hasil Koreksi", value=f"Rp {row_hasil['Prediksi_Omzet_GWR']:,.2f}".replace(",", "."))
                 st.caption(f"Berbasis bobot lokal titik terdekat: **{row_hasil['Cabang_Terdekat_Ref']}** (Jarak: {row_hasil['Jarak_Ref_KM']:.2f} km).")
@@ -268,40 +284,38 @@ if menu_terpilih == "Simulasi Cabang Baru":
 elif menu_terpilih == "Performa & Evaluasi Model":
     st.title("Laporan Metrik Performa & Evaluasi Pemodelan")
     
-    tab_ols, tab_rf, tab_gwr = st.tabs([" 1. Baseline MLR (OLS)", " 2. Random Forest Regressor", " 3. Geographically Weighted Regression (GWR)"])
+    tab_ols, tab_rf, tab_gwr = st.tabs([" 1. Baseline MLR (OLS)", " 2. Random Forest Regressor (RFE)", " 3. Geographically Weighted Regression (GWR)"])
     
     with tab_ols:
         st.header("Multiple Linear Regression - OLS Baseline")
-        c1, c2 = st.columns(2)
-        c1.metric(label="R-squared (R²)", value="0.2179")
-        c2.metric(label="MAE", value="Rp 160.364.206,25")
+        c1, c2, c3 = st.columns(3)
+        c1.metric(label="R-squared (R²)", value="0.2021 (20.21%)")
+        c2.metric(label="MAE", value="Rp 157.004.203,63")
+        c3.metric(label="RMSE", value="Rp 245.384.591,74")
 
     with tab_rf:
-        st.header("Random Forest Regressor (Optimized)")
-        rf1, rf2 = st.columns(2)
-        rf1.metric(label="Final Optimized R-squared", value="0.2675")
-        rf2.metric(label="Mean Absolute Error (MAE)", value="Rp 154.615.822,10")
+        st.header("Random Forest Regressor (RFE Teroptimasi)")
+        rf1, rf2, rf3 = st.columns(3)
+        rf1.metric(label="R-squared (Raw Scale)", value="0.2319 (23.19%)")
+        rf2.metric(label="Mean Absolute Error (MAE)", value="Rp 146.359.542,33")
+        rf3.metric(label="RMSE", value="Rp 240.758.416,16")
+        
+        st.caption(" Note: R-squared pada Log Scale selama proses RFE mencapai **0.2926 (29.26%)**.")
+        rf_selected_cols = gwr_meta.get('features_rf_selected', [])
+        if rf_selected_cols:
+            st.write("**Fitur Terpilih (RFE Ranking):**")
+            st.write(", ".join(rf_selected_cols))
 
     with tab_gwr:
         st.header("Geographically Weighted Regression (GWR) Spasial")
         g1, g2, g3 = st.columns(3)
-        g1.metric(label="R-squared Global (R²)", value="0.3480")
-        g2.metric(label="Adjusted R-squared", value="0.2940")
-        g3.metric(label="RMSE Spasial", value="Rp 207.524.678,53")
+        g1.metric(label="R-squared Spasial (R²)", value="0.3372 (33.72%)")
+        g2.metric(label="MAE Spasial", value="Rp 149.386.346,85")
+        g3.metric(label="RMSE Spasial", value="Rp 209.228.781,86")
         
-        coef_data = {
-            'Nama Parameter/Variabel': [
-                'Intercept (Konstanta Spasial)', 'umk', 'penduduk', 'kemiskinan', 
-                'jumlah_kompetitor', 'jumlah_pasar_tradisional', 'jarak_pasar', 
-                'lebar_ruko', 'jumlah_bangunan', 'kategori_wilayah_mapped', 
-                'jalan_mapped', 'commercial_hub_index', 'premium_spot_score', 'comp_per_pop'
-            ],
-            'Rata-rata Koefisien (Beta)': [
-                -0.1700, 0.3753, -0.0221, 0.0065, 
-                0.1421, 0.0439, 0.0633, 0.2014, 
-                -0.0652, 0.0816, -0.0864, 0.2125, 
-                -0.0562, -1.3624
-            ]
-        }
-        df_coef = pd.DataFrame(coef_data)
+        st.markdown("---")
+        st.subheader("Daftar Variabel Fitur Spasial Terintegrasi")
+        df_coef = pd.DataFrame({
+            'Fitur Spasial': gwr_meta['features_GW2']
+        })
         st.table(df_coef)
